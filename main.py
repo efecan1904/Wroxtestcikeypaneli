@@ -1,6 +1,8 @@
 import os, re, time, secrets, sqlite3
 from functools import wraps
-from flask import Flask, g, request, session, redirect, abort, flash, jsonify, render_template_string
+import io, csv, tempfile
+from urllib.parse import quote
+from flask import Flask, send_file, g, request, session, redirect, abort, flash, jsonify, render_template_string
 from werkzeug.security import generate_password_hash, check_password_hash
 
 DB = os.environ.get("DB_PATH", "wrox.db")
@@ -26,6 +28,7 @@ def init():
     CREATE TABLE IF NOT EXISTS used(code TEXT, user_id INTEGER, UNIQUE(code, user_id));
     CREATE TABLE IF NOT EXISTS ledger(user_id INTEGER, amount INTEGER, what TEXT, at INTEGER);
     CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, name TEXT, days INTEGER, price INTEGER, active INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, user_id INTEGER, stars INTEGER, amount INTEGER, status TEXT DEFAULT 'bekliyor', at INTEGER);
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);""")
     for i, (n, d, p) in PLANS.items():
         old = c.execute("SELECT v FROM settings WHERE k=?", ("price_" + i,)).fetchone()
@@ -64,8 +67,12 @@ def guard():
     g.user = one("SELECT * FROM users WHERE id=?", session.get("uid"))
     if g.user and g.user["banned"]:
         session.clear(); g.user = None
+    if setting("bakim") == "1" and g.user and g.user["name"] != ADMIN and request.path not in ("/cikis", "/connect", "/api/verify", "/ping"):
+        return page("<section><h2>Bakımdayız</h2><p>Birazdan tekrar dene.</p></section>"), 503
     if request.method == "POST" and request.path not in ("/connect", "/api/verify"):
         if not secrets.compare_digest(request.form.get("csrf", "").encode(), session.get("csrf", "-").encode()): abort(400)
+
+def cfg(): return dict(kur=float(setting("kur","0.5")), tg=setting("tg","exercan"), bakim=setting("bakim")=="1", kayit=setting("kayit","1")=="1")
 
 def login_required(f):
     @wraps(f)
@@ -82,7 +89,7 @@ def admin_required(f):
 def page(body, **ctx):
     session.setdefault("csrf", secrets.token_hex(16))
     return render_template_string(TOP + body + "</main></body></html>", admin=bool(g.user and g.user["name"] == ADMIN),
-        plans=plans(), now=int(time.time()), duyuru=setting("duyuru"), kur=float(setting("kur","0.5")), tg=setting("tg","exercan"), **ctx)
+        plans=plans(), now=int(time.time()), duyuru=setting("duyuru"), **cfg(), **ctx)
 
 @app.route("/giris", methods=["GET", "POST"])
 @app.route("/kayit", methods=["GET", "POST"])
@@ -91,7 +98,9 @@ def auth():
     if request.method == "POST":
         n, p = request.form.get("name", "").strip().lower(), request.form.get("pw", "")
         f = [t for t in fails.get(n, []) if t > time.time() - 300]
-        if reg:
+        if reg and not cfg()["kayit"]:
+            flash("Yeni kayıt şu an kapalı.")
+        elif reg:
             if not re.fullmatch(r"[a-z0-9_]{3,20}", n) or len(p) < 8:
                 flash("Ad 3-20 harf/rakam, şifre en az 8 karakter olmalı.")
             elif not run("INSERT OR IGNORE INTO users(name,pw) VALUES(?,?)", n, generate_password_hash(p)):
@@ -118,7 +127,7 @@ def home():
     s = "%" + request.args.get("ara", "") + "%"
     if g.user["name"] == ADMIN: rows = q(sql + " WHERE k.code LIKE ? OR u.name LIKE ? ORDER BY k.id DESC LIMIT 1000", s, s)
     else: rows = q(sql + " WHERE k.owner=? AND k.code LIKE ? ORDER BY k.id DESC", g.user["id"], s)
-    return page(HOME, rows=rows, ledger=q("SELECT * FROM ledger WHERE user_id=? ORDER BY at DESC LIMIT 10", g.user["id"]))
+    return page(HOME, reqs=q("SELECT * FROM requests WHERE user_id=? ORDER BY id DESC LIMIT 10", g.user["id"]), rows=rows, ledger=q("SELECT * FROM ledger WHERE user_id=? ORDER BY at DESC LIMIT 10", g.user["id"]))
 
 @app.post("/key/yeni")
 @login_required
@@ -160,11 +169,53 @@ def key_action(i, act):
         else:
             run("DELETE FROM devices WHERE key_id=?", i)
             run("UPDATE keys SET resets=resets+1 WHERE id=?", i)
+    elif act == "uzat" and boss:
+        add = number("gun", -3650, 3650) * 86400
+        if k["expires"]: run("UPDATE keys SET expires=? WHERE id=?", max(int(time.time()), k["expires"]) + add, i)
+        else: flash("Süresi başlamamış veya süresiz key uzatılamaz.")
     elif act == "durdur" and boss: run("UPDATE keys SET paused=1-paused WHERE id=?", i)
     elif act == "sil" and boss:
         run("DELETE FROM devices WHERE key_id=?", i); run("DELETE FROM keys WHERE id=?", i)
     else: abort(403)
     return redirect("/")
+
+@app.post("/istek")
+@login_required
+def top_up():
+    stars = number("stars", 1, 1000000)
+    amount = max(1, round(stars * cfg()["kur"]))
+    if one("SELECT COUNT(*) FROM requests WHERE user_id=? AND status='bekliyor'", g.user["id"])[0] >= 3:
+        flash("Bekleyen 3 isteğin var. Önce onlar sonuçlansın."); return redirect("/#yukle")
+    run("INSERT INTO requests(user_id,stars,amount,at) VALUES(?,?,?,?)", g.user["id"], stars, amount, int(time.time()))
+    msg = f"Merhaba, WROX bakiye isteği gönderdim. Kullanıcı: {g.user['name']}, {stars} yıldız ({amount} TL)."
+    return redirect(f"https://t.me/{cfg()['tg']}?text={quote(msg)}")
+
+@app.post("/sifre")
+@login_required
+def own_password():
+    new = request.form.get("new", "")
+    if g.user["name"] == ADMIN: flash("Admin şifresi Render ayarından değişir.")
+    elif len(new) < 8 or not check_password_hash(g.user["pw"], request.form.get("old", "")): flash("Eski şifre yanlış veya yeni şifre 8 karakterden kısa.")
+    else:
+        run("UPDATE users SET pw=? WHERE id=?", generate_password_hash(new), g.user["id"]); flash("Şifren değişti.")
+    return redirect("/")
+
+@app.route("/indir/<kind>")
+@admin_required
+def download(kind):
+    if kind == "keyler":
+        out = io.StringIO(); w = csv.writer(out)
+        w.writerow(["key", "sahip", "paket", "cihaz", "bitis", "not"])
+        safe = lambda v: "'" + v if str(v).startswith(("=", "+", "-", "@")) else v
+        for r in q("SELECT k.*, u.name un FROM keys k JOIN users u ON u.id=k.owner"):
+            w.writerow([safe(x) for x in (r["code"], r["un"], r["plan"], r["maxdev"], tarih(r["expires"]) if r["expires"] else "", r["note"] or "")])
+        return send_file(io.BytesIO(out.getvalue().encode("utf-8-sig")), as_attachment=True, download_name="keyler.csv")
+    if kind == "yedek":
+        with tempfile.TemporaryDirectory() as t:
+            path = os.path.join(t, "y.db"); dst = sqlite3.connect(path); db().backup(dst); dst.close()
+            data = open(path, "rb").read()
+        return send_file(io.BytesIO(data), as_attachment=True, download_name="wrox-yedek.db")
+    abort(404)
 
 @app.post("/kod")
 @login_required
@@ -203,6 +254,8 @@ def panel():
             tg = request.form.get("tg", "").strip().lstrip("@")
             run("INSERT OR REPLACE INTO settings VALUES('kur',?)", str(kur))
             if re.fullmatch(r"[A-Za-z0-9_]{5,32}", tg): run("INSERT OR REPLACE INTO settings VALUES('tg',?)", tg)
+            for name in ("bakim", "kayit"):
+                run("INSERT OR REPLACE INTO settings VALUES(?,?)", name, "1" if request.form.get(name) == "1" else "0")
             flash("Kaydedildi.")
         elif a == "paket":
             pid, name = request.form.get("pid") or "p" + secrets.token_hex(4), request.form.get("name", "").strip()[:30]
@@ -217,9 +270,30 @@ def panel():
             else:
                 run("UPDATE users SET pw=? WHERE id=? AND name!=?", generate_password_hash(p), number("uid", 1, 10**9), ADMIN)
                 flash("Şifre değişti.")
+        elif a in ("onay", "red"):
+            rid = number("rid", 1, 10**9)
+            with db() as c:
+                if c.execute("UPDATE requests SET status=? WHERE id=? AND status='bekliyor'", ("onaylandı" if a == "onay" else "reddedildi", rid)).rowcount and a == "onay":
+                    r = c.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
+                    c.execute("UPDATE users SET bal=bal+? WHERE id=?", (r["amount"], r["user_id"]))
+                    c.execute("INSERT INTO ledger VALUES(?,?,?,?)", (r["user_id"], r["amount"], "Yıldız yüklemesi", int(time.time())))
+        elif a == "temizle":
+            old = "SELECT id FROM keys WHERE expires IS NOT NULL AND expires<?"
+            run(f"DELETE FROM devices WHERE key_id IN ({old})", int(time.time()))
+            flash(f"{run(f'DELETE FROM keys WHERE id IN ({old})', int(time.time()))} süresi dolmuş key silindi.")
+        elif a == "kodsil": run("DELETE FROM redeem WHERE code=?", request.form.get("code", ""))
+        elif a == "uyesil":
+            uid = number("uid", 1, 10**9)
+            if uid != g.user["id"] and request.form.get("emin") == "SIL":
+                run("DELETE FROM devices WHERE key_id IN (SELECT id FROM keys WHERE owner=?)", uid)
+                for t, col in (("keys","owner"), ("requests","user_id"), ("ledger","user_id"), ("used","user_id"), ("users","id")):
+                    run(f"DELETE FROM {t} WHERE {col}=?", uid)
+                flash("Üye silindi.")
+            else: flash("Silmek için kutuya SIL yaz.")
         return redirect("/yonetim")
     stats = one("SELECT (SELECT COUNT(*) FROM users) u, (SELECT COUNT(*) FROM keys) k, (SELECT COUNT(*) FROM devices) d, (SELECT -COALESCE(SUM(amount),0) FROM ledger WHERE what LIKE '%key') s")
-    return page(PANEL, users=q("SELECT u.*, (SELECT COUNT(*) FROM keys k WHERE k.owner=u.id) n FROM users u WHERE name LIKE ? ORDER BY id DESC", "%" + request.args.get("uye", "") + "%"), codes=q("SELECT * FROM redeem WHERE uses>0"), st=stats)
+    return page(PANEL, reqs=q("SELECT r.*, u.name FROM requests r JOIN users u ON u.id=r.user_id ORDER BY r.status='bekliyor' DESC, r.id DESC LIMIT 50"),
+        log=q("SELECT l.*, u.name FROM ledger l JOIN users u ON u.id=l.user_id ORDER BY l.at DESC LIMIT 50"), users=q("SELECT u.*, (SELECT COUNT(*) FROM keys k WHERE k.owner=u.id) n FROM users u WHERE name LIKE ? ORDER BY id DESC", "%" + request.args.get("uye", "") + "%"), codes=q("SELECT * FROM redeem WHERE uses>0"), st=stats)
 
 @app.route("/yonetim/uye/<int:i>")
 @admin_required
@@ -301,25 +375,30 @@ HOME = """{% if not admin %}<section>Bakiyen<div class=big>{{g.user.bal}} TL</di
 <select name=plan>{% for p,v in plans.items() if v[3] %}<option value="{{p}}">{{v[0]}}{% if not admin %}, {{v[2]}} TL/cihaz{% endif %}</option>{% endfor %}</select>
 <label class=t>Cihaz sınırı</label><input name=dev type=number value=1 min=1 max="{{100000 if admin else 100}}"><label class=t>Adet</label><input name=count type=number value=1 min=1 max="{{1000 if admin else 50}}">
 <input name=word placeholder="Özel key (boşsa rastgele)"><input name=note placeholder="Not"><button>{{'Oluştur' if admin else 'Satın al'}}</button></form></section>
-{% if not admin %}<section id=yukle><h2>Telegram Yıldızı ile yükle</h2><p>Paketi seç, Telegram'da mesajı gönder. Yıldız onaylanınca bakiyen eklenir.</p><div class=grid>
-{% for s in [50,100,250,500,1000,2500] %}<a class=btn target=_blank rel=noopener href="https://t.me/{{tg}}?text={{('Merhaba, WROX bakiye yüklemek istiyorum. Kullanıcı adım: ' ~ g.user.name ~ '. Paket: ' ~ s ~ ' yıldız (' ~ (s*kur)|round|int ~ ' TL)')|urlencode}}">⭐ {{s}}<br>{{(s*kur)|round|int}} TL</a>{% endfor %}</div>
+{% if not admin %}<section id=yukle><h2>Telegram Yıldızı ile yükle</h2><p>Paketi seç, Telegram'da mesajı gönder. Yıldız onaylanınca bakiyen eklenir.</p><div class=grid>{% for s in [50,100,250,500,1000,2500] %}<form method=post action="/istek">""" + C + """<button name=stars value={{s}}>⭐ {{s}}<br>{{(s*kur)|round|int}} TL</button></form>{% endfor %}</div>
+<form method=post action="/istek" style="margin-top:10px">""" + C + """<input name=stars type=number min=1 placeholder="Başka miktar (yıldız)" required><button>İstek gönder</button></form>
+{% for r in reqs %}<p>⭐ {{r.stars}} ({{r.amount}} TL): {{r.status}}</p>{% endfor %}
 <h2 style="margin-top:20px">Yükleme kodu</h2><form method=post action="/kod">""" + C + """<input name=code placeholder="Kod" required><button>Kodu kullan</button></form></section>{% endif %}
 <section id=keyler><h2>Keyler</h2><form><input name=ara placeholder="Key ara" value="{{request.args.get('ara','')}}"><button>Ara</button></form>
 {% for k in rows %}<div class=k><b>{{k.code}}</b><br>{{plans[k.plan][0]}}, cihaz {{k.used}}/{{k.maxdev}}{% if admin %}, sahibi {{k.owner_name}}{% endif %}<br>
 {% if k.paused %}Durduruldu{% elif k.expires and k.expires<now %}Süresi doldu{% elif k.expires %}Bitiş: {{k.expires|tarih}}{% elif plans[k.plan][1] %}İlk girişte başlar{% else %}Süresiz{% endif %} {{k.note}}
 <form method=post>""" + C + """<button type=button onclick="navigator.clipboard.writeText({{k.code|tojson|forceescape}})">Kopyala</button><button formaction="/key/{{k.id}}/sifirla">Cihaz sıfırla</button>
-{% if admin %}<button formaction="/key/{{k.id}}/durdur">{{'Devam ettir' if k.paused else 'Durdur'}}</button><button formaction="/key/{{k.id}}/sil">Sil</button>{% endif %}</form></div>{% else %}<p>Henüz key yok.</p>{% endfor %}</section>
+{% if admin %}<input name=gun type=number value=7 aria-label="Gün"><button formaction="/key/{{k.id}}/uzat">Süre uzat (gün)</button><button formaction="/key/{{k.id}}/durdur">{{'Devam ettir' if k.paused else 'Durdur'}}</button><button formaction="/key/{{k.id}}/sil">Sil</button>{% endif %}</form></div>{% else %}<p>Henüz key yok.</p>{% endfor %}</section>
+{% if not admin %}<section><h2>Şifre değiştir</h2><form method=post action="/sifre">""" + C + """<input name=old type=password placeholder="Eski şifre" required><input name=new type=password placeholder="Yeni şifre" required><button>Değiştir</button></form></section>{% endif %}
 <section id=gecmis><h2>Son işlemler</h2>{% for l in ledger %}<p>{{l.at|tarih}}: {{l.what}} ({{l.amount}} TL)</p>{% else %}<p>Henüz işlem yok.</p>{% endfor %}</section>"""
 
 PANEL = """<div class=grid><section>Üye<div class=big>{{st.u}}</div></section><section>Key<div class=big>{{st.k}}</div></section><section>Cihaz<div class=big>{{st.d}}</div></section><section>Satış TL<div class=big>{{st.s}}</div></section></div>
+<details class=k open><summary>Bakiye istekleri</summary>{% for r in reqs %}<div class=k><b>{{r.name}}</b>: ⭐ {{r.stars}}, {{r.amount}} TL<br>{{r.at|tarih}}, {{r.status}}{% if r.status=='bekliyor' %}<form method=post>""" + C + """<input type=hidden name=rid value={{r.id}}><button name=act value=onay>Kabul et</button><button name=act value=red>Reddet</button></form>{% endif %}</div>{% else %}<p>İstek yok.</p>{% endfor %}<p>Yıldızın geldiğini görmeden kabul etme.</p></details>
+<details class=k><summary>Araçlar ve yedek</summary><a class=btn style="display:block;margin-bottom:8px" href="/indir/keyler">Keyleri indir</a><a class=btn style="display:block;margin-bottom:8px" href="/indir/yedek">Veritabanı yedeği indir</a><form method=post>""" + C + """<button name=act value=temizle>Süresi dolan keyleri sil</button></form></details>
+<details class=k><summary>Tüm işlemler</summary>{% for l in log %}<p>{{l.at|tarih}}, {{l.name}}: {{l.what}} ({{l.amount}} TL)</p>{% endfor %}</details>
 <details class=k open><summary>Üyeler ve bakiye</summary><form><input name=uye placeholder="Üye ara" value="{{request.args.get('uye','')}}"><button>Ara</button></form>
 {% for u in users %}<div class=k><b><a href="/yonetim/uye/{{u.id}}">{{u.name}}</a></b>: {{u.bal}} TL, {{u.n}} key {{'(banlı)' if u.banned}}<form method=post>""" + C + """<input type=hidden name=uid value="{{u.id}}"><input name=amount type=number placeholder="Eklenecek TL" value=0><button name=act value=bakiye>Bakiye ekle</button><button name=act value=ban>{{'Banı aç' if u.banned else 'Banla'}}</button></form></div>{% endfor %}</details>
 <details class=k><summary>Paketler ve fiyatlar</summary>{% for p,v in plans.items() %}<form method=post class=k>""" + C + """<input type=hidden name=act value=paket><input type=hidden name=pid value="{{p}}"><label class=t>{{v[1] ~ ' gün' if v[1] else 'Süresiz'}}</label><input name=name value="{{v[0]}}" aria-label="Paket adı"><input name=price type=number value="{{v[2]}}" aria-label="Fiyat TL"><select name=active><option value=1>Satışta</option><option value=0 {{'selected' if not v[3]}}>Kapalı</option></select><button>Kaydet</button></form>{% endfor %}
 <form method=post>""" + C + """<input type=hidden name=act value=paket><input type=hidden name=active value=1><input name=name placeholder="Yeni paket adı" required><input name=days type=number placeholder="Gün (0 = süresiz)" required><input name=price type=number placeholder="Fiyat TL" required><button>Paket ekle</button></form></details>
-<details class=k><summary>Yükleme kodları</summary><form method=post>""" + C + """<input type=hidden name=act value=kod><input name=amount type=number placeholder="TL" required><input name=uses type=number placeholder="Kaç kişi kullanabilir" required><button>Kod oluştur</button></form>{% for c in codes %}<p>{{c.code}}: {{c.amount}} TL, {{c.uses}} hak</p>{% endfor %}</details>
-<details class=k><summary>Ayarlar</summary><form method=post>""" + C + """<input type=hidden name=act value=ayar><label class=t>Duyuru</label><input name=duyuru value="{{duyuru}}"><label class=t>1 yıldız kaç TL</label><input name=kur type=number step=0.01 min=0.01 value="{{kur}}"><label class=t>Telegram kullanıcı adın</label><input name=tg value="{{tg}}"><button>Kaydet</button></form></details>"""
+<details class=k><summary>Yükleme kodları</summary><form method=post>""" + C + """<input type=hidden name=act value=kod><input name=amount type=number placeholder="TL" required><input name=uses type=number placeholder="Kaç kişi kullanabilir" required><button>Kod oluştur</button></form>{% for c in codes %}<p>{{c.code}}: {{c.amount}} TL, {{c.uses}} hak</p><form method=post>""" + C + """<input type=hidden name=code value="{{c.code}}"><button name=act value=kodsil>Kodu sil</button></form>{% endfor %}</details>
+<details class=k><summary>Ayarlar</summary><form method=post>""" + C + """<input type=hidden name=act value=ayar><label class=t>Bakım modu</label><select name=bakim><option value=0>Kapalı</option><option value=1 {{'selected' if bakim}}>Açık</option></select><label class=t>Yeni kayıt</label><select name=kayit><option value=1>Açık</option><option value=0 {{'selected' if not kayit}}>Kapalı</option></select><label class=t>Duyuru</label><input name=duyuru value="{{duyuru}}"><label class=t>1 yıldız kaç TL</label><input name=kur type=number step=0.01 min=0.01 value="{{kur}}"><label class=t>Telegram kullanıcı adın</label><input name=tg value="{{tg}}"><button>Kaydet</button></form></details>"""
 
-MEMBER = """<section><h2>{{u.name}}</h2><p>Bakiye {{u.bal}} TL{{', banlı' if u.banned}}</p><form method=post action="/yonetim">""" + C + """<input type=hidden name=uid value="{{u.id}}"><input type=hidden name=act value=sifre><input name=pw placeholder="Yeni şifre" required><button>Şifre değiştir</button></form></section>
+MEMBER = """<section><h2>{{u.name}}</h2><p>Bakiye {{u.bal}} TL{{', banlı' if u.banned}}</p><form method=post action="/yonetim">""" + C + """<input type=hidden name=uid value="{{u.id}}"><input type=hidden name=act value=sifre><input name=pw placeholder="Yeni şifre" required><button>Şifre değiştir</button></form><form method=post action="/yonetim" style="margin-top:10px">""" + C + """<input type=hidden name=uid value="{{u.id}}"><input name=emin placeholder="Silmek için SIL yaz"><button name=act value=uyesil>Üyeyi sil</button></form></section>
 <section><h2>Keyleri</h2>{% for k in keys %}<div class=k><b>{{k.code}}</b><br>{{plans[k.plan][0]}}, {{'durduruldu' if k.paused else (k.expires|tarih if k.expires else 'bitiş yok')}}{% for d in devs if d.key_id==k.id %}<br>Cihaz: {{d.hwid}}, son giriş {{d.seen|tarih}}{% endfor %}</div>{% else %}<p>Key yok.</p>{% endfor %}</section>
 <section><h2>İşlemleri</h2>{% for l in ledger %}<p>{{l.at|tarih}}: {{l.what}} ({{l.amount}} TL)</p>{% endfor %}</section>"""
 
