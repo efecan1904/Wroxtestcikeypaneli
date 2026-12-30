@@ -82,7 +82,7 @@ def admin_required(f):
 def page(body, **ctx):
     session.setdefault("csrf", secrets.token_hex(16))
     return render_template_string(TOP + body + "</main></body></html>", admin=bool(g.user and g.user["name"] == ADMIN),
-        plans=plans(), now=int(time.time()), duyuru=setting("duyuru"), **ctx)
+        plans=plans(), now=int(time.time()), duyuru=setting("duyuru"), kur=float(setting("kur","0.5")), tg=setting("tg","exercan"), **ctx)
 
 @app.route("/giris", methods=["GET", "POST"])
 @app.route("/kayit", methods=["GET", "POST"])
@@ -116,7 +116,7 @@ def logout():
 def home():
     sql = "SELECT k.*, u.name owner_name, (SELECT COUNT(*) FROM devices d WHERE d.key_id=k.id) used FROM keys k JOIN users u ON u.id=k.owner"
     s = "%" + request.args.get("ara", "") + "%"
-    if g.user["name"] == ADMIN: rows = q(sql + " WHERE k.code LIKE ? OR u.name LIKE ? ORDER BY k.id DESC LIMIT 200", s, s)
+    if g.user["name"] == ADMIN: rows = q(sql + " WHERE k.code LIKE ? OR u.name LIKE ? ORDER BY k.id DESC LIMIT 1000", s, s)
     else: rows = q(sql + " WHERE k.owner=? AND k.code LIKE ? ORDER BY k.id DESC", g.user["id"], s)
     return page(HOME, rows=rows, ledger=q("SELECT * FROM ledger WHERE user_id=? ORDER BY at DESC LIMIT 10", g.user["id"]))
 
@@ -126,7 +126,8 @@ def new_key():
     plan = request.form.get("plan")
     P = plans()
     if plan not in P or not P[plan][3]: abort(400)
-    dev, count = number("dev", 1, 100), number("count", 1, 50)
+    boss = g.user["name"] == ADMIN
+    dev, count = number("dev", 1, 100000 if boss else 100), number("count", 1, 1000 if boss else 50)
     word = request.form.get("word", "").strip()
     if word and (not re.fullmatch(r"[A-Za-z0-9_-]{4,32}", word) or count > 1):
         flash("Özel key 4-32 karakter olmalı ve adet 1 seçilmeli."); return redirect("/")
@@ -143,7 +144,7 @@ def new_key():
                           (code, g.user["id"], plan, dev, request.form.get("note", "")[:60]))
                 made.append(code)
             c.execute("INSERT INTO ledger VALUES(?,?,?,?)", (g.user["id"], -cost, f"{count} adet {P[plan][0]} key", int(time.time())))
-        flash("Oluşturuldu: " + "  ".join(made))
+        flash("Oluşturuldu: " + "  ".join(made[:20]) + (f"  (toplam {count}, hepsi listede)" if count > 20 else ""))
     except sqlite3.IntegrityError:
         flash("Bu key zaten var. Bakiyen düşmedi.")
     return redirect("/")
@@ -197,6 +198,11 @@ def panel():
         elif a == "ban": run("UPDATE users SET banned=1-banned WHERE id=? AND name!=?", number("uid", 1, 10**9), ADMIN)
         elif a == "ayar":
             run("INSERT OR REPLACE INTO settings VALUES('duyuru',?)", request.form.get("duyuru", "")[:300])
+            try: kur = min(1000.0, max(0.01, float(request.form.get("kur", "0.5"))))
+            except ValueError: abort(400)
+            tg = request.form.get("tg", "").strip().lstrip("@")
+            run("INSERT OR REPLACE INTO settings VALUES('kur',?)", str(kur))
+            if re.fullmatch(r"[A-Za-z0-9_]{5,32}", tg): run("INSERT OR REPLACE INTO settings VALUES('tg',?)", tg)
             flash("Kaydedildi.")
         elif a == "paket":
             pid, name = request.form.get("pid") or "p" + secrets.token_hex(4), request.form.get("name", "").strip()[:30]
@@ -257,51 +263,65 @@ def tarih(t): return time.strftime("%d.%m.%Y %H:%M", time.gmtime(t + 10800))
 
 TOP = """<!doctype html><html lang=tr><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>WROX</title>
 <link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@700&family=Manrope:wght@400;700&display=swap" rel=stylesheet>
-<style>:root{--bg:#e9eef2;--card:#fff;--ink:#14283a;--line:#c5d1da;--brass:#e0a526}
-@media(prefers-color-scheme:dark){:root{--bg:#10222f;--card:#183141;--ink:#e6eef3;--line:#2e4c61}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px Manrope,sans-serif}
-header{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:14px;border-bottom:3px solid var(--brass)}
-h1{font:700 26px Unbounded,sans-serif;margin:0 auto 0 0}h2{font-size:18px;margin:26px 0 10px}a{color:inherit}
-main{max-width:720px;margin:auto;padding:14px}form{display:flex;flex-wrap:wrap;gap:8px}header form{margin:0}
-input,select,button{font:inherit;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);min-width:0;flex:1}
-button{background:var(--brass);border-color:var(--brass);color:#14283a;font-weight:700;cursor:pointer}
-.k{background:var(--card);border-left:8px dashed var(--brass);padding:12px;margin:10px 0;overflow-wrap:anywhere}
-.k b{font-size:16px}.k form{margin-top:8px}label{width:100%}.msg{border:2px solid var(--brass);padding:10px;overflow-wrap:anywhere}
-@media(max-width:520px){main input,main select,main button{flex:1 1 100%;min-height:46px;font-size:16px}header{gap:10px}h1{width:100%;flex:none}}</style>
-<header><h1>WROX</h1>{% if g.user %}<a href="/">Keylerim</a>{% if admin %}<a href="/yonetim">Yönetim</a>{% else %}<b>{{g.user.bal}} TL</b>{% endif %}
-<form method=post action="/cikis"><input type=hidden name=csrf value="{{session.csrf}}"><button>Çıkış</button></form>{% endif %}</header><main>
+<style>:root{color-scheme:dark;--red:#ff2d55;--line:#2a2a35}*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:#000;color:#f2f2f5;font:15px Manrope,sans-serif;min-height:100vh}canvas{position:fixed;inset:0;z-index:-1;pointer-events:none}a{color:inherit}
+header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;padding:12px 16px;background:#000d;border-bottom:1px solid var(--line)}
+.logo{font:700 22px Unbounded,sans-serif;margin-right:auto;text-shadow:0 0 16px var(--red)}
+#ac{display:none}.burger{font-size:28px;cursor:pointer;line-height:1;padding:4px 8px}
+nav{position:fixed;top:0;bottom:0;right:0;width:250px;padding:64px 18px;background:#0b0b10;border-left:1px solid var(--red);transform:translateX(100%);visibility:hidden;transition:.25s;z-index:8;overflow:auto}
+#ac:checked~nav{transform:none;visibility:visible}#ac:focus-visible~header .burger{outline:2px solid var(--red)}
+nav a{display:block;padding:13px 4px;border-bottom:1px solid var(--line);text-decoration:none;font-weight:700}nav label{position:absolute;top:14px;right:18px;font-size:26px;cursor:pointer}nav form{margin-top:20px}
+main{max-width:640px;margin:auto;padding:14px}section,.k,.msg{background:#0d0d13e8;border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0;overflow-wrap:anywhere;scroll-margin-top:70px}
+.msg{border-color:var(--red)}h2{font:700 16px Unbounded,sans-serif;margin:0 0 14px}summary{font:700 16px Unbounded,sans-serif;cursor:pointer}details[open] summary{margin-bottom:14px}
+form{display:flex;flex-wrap:wrap;gap:8px}input,select,button,.btn{font:16px Manrope,sans-serif;min-height:46px;padding:11px;border-radius:10px;border:1px solid var(--line);background:#14141c;color:#fff;flex:1 1 100%;min-width:0}
+button,.btn{background:var(--red);border-color:var(--red);font-weight:700;cursor:pointer;text-align:center;text-decoration:none}label.t{width:100%;color:#a5a5b5}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.big{font:700 34px Unbounded,sans-serif;margin:4px 0}.k form{margin-top:10px}.k button{flex:1 1 40%}
+@media(prefers-reduced-motion:reduce){canvas{display:none}*{transition:none!important;scroll-behavior:auto!important}}</style>
+<canvas id=r></canvas><input type=checkbox id=ac aria-label="Menü">
+<header><a class=logo href="/" style="text-decoration:none">WROX</a>{% if g.user %}<b>{{'Admin' if admin else g.user.bal ~ ' TL'}}</b><label class=burger for=ac>☰</label>{% endif %}</header>
+{% if g.user %}<nav><label for=ac>✕</label>
+{% if admin %}<a href="/#olustur">Key oluştur</a><a href="/#keyler">Keyler</a><a href="/yonetim">Yönetim paneli</a>
+{% else %}<a href="/#olustur">Key satın al</a><a href="/#yukle">Bakiye yükle</a><a href="/#keyler">Keylerim</a><a href="/#gecmis">İşlemlerim</a>{% endif %}
+<a href="https://t.me/{{tg}}" target=_blank rel=noopener>Telegram destek</a>
+<form method=post action="/cikis"><input type=hidden name=csrf value="{{session.csrf}}"><button>Çıkış yap</button></form></nav>{% endif %}
+<main onclick="document.getElementById('ac').checked=false">
+<script>(()=>{const c=document.getElementById('r'),x=c.getContext('2d');let w,h,d;
+function size(){w=c.width=innerWidth;h=c.height=innerHeight;d=Array.from({length:Math.min(160,w/4|0)},()=>({x:Math.random()*w,y:Math.random()*h,v:6+Math.random()*9,l:10+Math.random()*18}))}
+function draw(){x.clearRect(0,0,w,h);x.strokeStyle='rgba(150,190,255,.4)';x.beginPath();for(const p of d){x.moveTo(p.x,p.y);x.lineTo(p.x-2,p.y+p.l);p.y+=p.v;p.x-=1;if(p.y>h){p.y=-p.l;p.x=Math.random()*(w+60)}}x.stroke();requestAnimationFrame(draw)}
+addEventListener('resize',size);size();draw()})()</script>
 {% if duyuru %}<p class=msg>{{duyuru}}</p>{% endif %}{% for m in get_flashed_messages() %}<p class=msg>{{m}}</p>{% endfor %}"""
 
-AUTH = """<h2>{{'Kayıt ol' if reg else 'Giriş yap'}}</h2><form method=post><input type=hidden name=csrf value="{{session.csrf}}">
-<input name=name placeholder="Kullanıcı adı" required><input name=pw type=password placeholder="Şifre" required><button>{{'Kayıt ol' if reg else 'Giriş yap'}}</button></form>
-<p><a href="{{'/giris' if reg else '/kayit'}}">{{'Hesabım var' if reg else 'Hesap oluştur'}}</a></p>"""
+C = '<input type=hidden name=csrf value="{{session.csrf}}">'
 
-HOME = """<h2>{{'Ücretsiz key oluştur' if admin else 'Key satın al'}}</h2><form method=post action="/key/yeni"><input type=hidden name=csrf value="{{session.csrf}}">
+AUTH = """<section><h2>{{'Kayıt ol' if reg else 'Giriş yap'}}</h2><form method=post>""" + C + """<input name=name placeholder="Kullanıcı adı" required><input name=pw type=password placeholder="Şifre" required><button>{{'Kayıt ol' if reg else 'Giriş yap'}}</button></form>
+<p><a href="{{'/giris' if reg else '/kayit'}}">{{'Zaten hesabım var' if reg else 'Yeni hesap oluştur'}}</a></p></section>"""
+
+HOME = """{% if not admin %}<section>Bakiyen<div class=big>{{g.user.bal}} TL</div></section>{% endif %}
+<section id=olustur><h2>{{'Ücretsiz key oluştur' if admin else 'Key satın al'}}</h2><form method=post action="/key/yeni">""" + C + """
 <select name=plan>{% for p,v in plans.items() if v[3] %}<option value="{{p}}">{{v[0]}}{% if not admin %}, {{v[2]}} TL/cihaz{% endif %}</option>{% endfor %}</select>
-<label>Cihaz sınırı</label><input name=dev type=number value=1 min=1 max=100><label>Adet</label><input name=count type=number value=1 min=1 max=50>
-<input name=word placeholder="Özel key (boşsa rastgele)"><input name=note placeholder="Not"><button>{{'Oluştur' if admin else 'Satın al'}}</button></form>
-{% if not admin %}<h2>Bakiye yükle</h2><form method=post action="/kod"><input type=hidden name=csrf value="{{session.csrf}}"><input name=code placeholder="Yükleme kodu" required><button>Yükle</button></form>{% endif %}
-<h2>Keyler</h2><form><input name=ara placeholder="Ara" value="{{request.args.get('ara','')}}"><button>Ara</button></form>
+<label class=t>Cihaz sınırı</label><input name=dev type=number value=1 min=1 max="{{100000 if admin else 100}}"><label class=t>Adet</label><input name=count type=number value=1 min=1 max="{{1000 if admin else 50}}">
+<input name=word placeholder="Özel key (boşsa rastgele)"><input name=note placeholder="Not"><button>{{'Oluştur' if admin else 'Satın al'}}</button></form></section>
+{% if not admin %}<section id=yukle><h2>Telegram Yıldızı ile yükle</h2><p>Paketi seç, Telegram'da mesajı gönder. Yıldız onaylanınca bakiyen eklenir.</p><div class=grid>
+{% for s in [50,100,250,500,1000,2500] %}<a class=btn target=_blank rel=noopener href="https://t.me/{{tg}}?text={{('Merhaba, WROX bakiye yüklemek istiyorum. Kullanıcı adım: ' ~ g.user.name ~ '. Paket: ' ~ s ~ ' yıldız (' ~ (s*kur)|round|int ~ ' TL)')|urlencode}}">⭐ {{s}}<br>{{(s*kur)|round|int}} TL</a>{% endfor %}</div>
+<h2 style="margin-top:20px">Yükleme kodu</h2><form method=post action="/kod">""" + C + """<input name=code placeholder="Kod" required><button>Kodu kullan</button></form></section>{% endif %}
+<section id=keyler><h2>Keyler</h2><form><input name=ara placeholder="Key ara" value="{{request.args.get('ara','')}}"><button>Ara</button></form>
 {% for k in rows %}<div class=k><b>{{k.code}}</b><br>{{plans[k.plan][0]}}, cihaz {{k.used}}/{{k.maxdev}}{% if admin %}, sahibi {{k.owner_name}}{% endif %}<br>
 {% if k.paused %}Durduruldu{% elif k.expires and k.expires<now %}Süresi doldu{% elif k.expires %}Bitiş: {{k.expires|tarih}}{% elif plans[k.plan][1] %}İlk girişte başlar{% else %}Süresiz{% endif %} {{k.note}}
-<form method=post><input type=hidden name=csrf value="{{session.csrf}}"><button type=button onclick="navigator.clipboard.writeText({{k.code|tojson|forceescape}})">Kopyala</button><button formaction="/key/{{k.id}}/sifirla">Cihaz sıfırla</button>
-{% if admin %}<button formaction="/key/{{k.id}}/durdur">{{'Devam' if k.paused else 'Durdur'}}</button><button formaction="/key/{{k.id}}/sil">Sil</button>{% endif %}</form></div>{% else %}<p>Henüz key yok. Yukarıdan oluştur.</p>{% endfor %}
-<h2>Son işlemler</h2>{% for l in ledger %}<p>{{l.at|tarih}}: {{l.what}} ({{l.amount}} TL)</p>{% endfor %}"""
+<form method=post>""" + C + """<button type=button onclick="navigator.clipboard.writeText({{k.code|tojson|forceescape}})">Kopyala</button><button formaction="/key/{{k.id}}/sifirla">Cihaz sıfırla</button>
+{% if admin %}<button formaction="/key/{{k.id}}/durdur">{{'Devam ettir' if k.paused else 'Durdur'}}</button><button formaction="/key/{{k.id}}/sil">Sil</button>{% endif %}</form></div>{% else %}<p>Henüz key yok.</p>{% endfor %}</section>
+<section id=gecmis><h2>Son işlemler</h2>{% for l in ledger %}<p>{{l.at|tarih}}: {{l.what}} ({{l.amount}} TL)</p>{% else %}<p>Henüz işlem yok.</p>{% endfor %}</section>"""
 
-PANEL = """<p class=k>{{st.u}} üye, {{st.k}} key, {{st.d}} cihaz, {{st.s}} TL satış</p>
-<h2>Yükleme kodu oluştur</h2><form method=post><input type=hidden name=csrf value="{{session.csrf}}"><input type=hidden name=act value=kod><input name=amount type=number placeholder="TL" required><input name=uses type=number placeholder="Kaç kişi" required><button>Oluştur</button></form>
-{% for c in codes %}<p>{{c.code}}: {{c.amount}} TL, {{c.uses}} hak</p>{% endfor %}
-<h2>Paketler ve fiyatlar</h2>{% for p,v in plans.items() %}<form method=post class=k><input type=hidden name=csrf value="{{session.csrf}}"><input type=hidden name=act value=paket><input type=hidden name=pid value="{{p}}">
-<label>{{v[1] ~ ' gün' if v[1] else 'Süresiz'}}</label><input name=name value="{{v[0]}}" aria-label="Paket adı"><input name=price type=number value="{{v[2]}}" aria-label="Fiyat TL"><select name=active><option value=1>Satışta</option><option value=0 {{'selected' if not v[3]}}>Kapalı</option></select><button>Kaydet</button></form>{% endfor %}
-<h2>Yeni paket</h2><form method=post><input type=hidden name=csrf value="{{session.csrf}}"><input type=hidden name=act value=paket><input type=hidden name=active value=1><input name=name placeholder="Paket adı" required><input name=days type=number placeholder="Gün (0 = süresiz)" required><input name=price type=number placeholder="Fiyat TL" required><button>Paket ekle</button></form>
-<h2>Duyuru</h2><form method=post><input type=hidden name=csrf value="{{session.csrf}}"><input type=hidden name=act value=ayar><input name=duyuru value="{{duyuru}}"><button>Kaydet</button></form>
-<h2>Üyeler</h2><form><input name=uye placeholder="Üye ara" value="{{request.args.get('uye','')}}"><button>Ara</button></form>{% for u in users %}<div class=k><b><a href="/yonetim/uye/{{u.id}}">{{u.name}}</a></b>: {{u.bal}} TL, {{u.n}} key {{'(banlı)' if u.banned}}<form method=post><input type=hidden name=csrf value="{{session.csrf}}"><input type=hidden name=uid value="{{u.id}}"><input name=amount type=number value=0><button name=act value=bakiye>Bakiye ekle</button><button name=act value=ban>{{'Banı aç' if u.banned else 'Banla'}}</button></form></div>{% endfor %}"""
+PANEL = """<div class=grid><section>Üye<div class=big>{{st.u}}</div></section><section>Key<div class=big>{{st.k}}</div></section><section>Cihaz<div class=big>{{st.d}}</div></section><section>Satış TL<div class=big>{{st.s}}</div></section></div>
+<details class=k open><summary>Üyeler ve bakiye</summary><form><input name=uye placeholder="Üye ara" value="{{request.args.get('uye','')}}"><button>Ara</button></form>
+{% for u in users %}<div class=k><b><a href="/yonetim/uye/{{u.id}}">{{u.name}}</a></b>: {{u.bal}} TL, {{u.n}} key {{'(banlı)' if u.banned}}<form method=post>""" + C + """<input type=hidden name=uid value="{{u.id}}"><input name=amount type=number placeholder="Eklenecek TL" value=0><button name=act value=bakiye>Bakiye ekle</button><button name=act value=ban>{{'Banı aç' if u.banned else 'Banla'}}</button></form></div>{% endfor %}</details>
+<details class=k><summary>Paketler ve fiyatlar</summary>{% for p,v in plans.items() %}<form method=post class=k>""" + C + """<input type=hidden name=act value=paket><input type=hidden name=pid value="{{p}}"><label class=t>{{v[1] ~ ' gün' if v[1] else 'Süresiz'}}</label><input name=name value="{{v[0]}}" aria-label="Paket adı"><input name=price type=number value="{{v[2]}}" aria-label="Fiyat TL"><select name=active><option value=1>Satışta</option><option value=0 {{'selected' if not v[3]}}>Kapalı</option></select><button>Kaydet</button></form>{% endfor %}
+<form method=post>""" + C + """<input type=hidden name=act value=paket><input type=hidden name=active value=1><input name=name placeholder="Yeni paket adı" required><input name=days type=number placeholder="Gün (0 = süresiz)" required><input name=price type=number placeholder="Fiyat TL" required><button>Paket ekle</button></form></details>
+<details class=k><summary>Yükleme kodları</summary><form method=post>""" + C + """<input type=hidden name=act value=kod><input name=amount type=number placeholder="TL" required><input name=uses type=number placeholder="Kaç kişi kullanabilir" required><button>Kod oluştur</button></form>{% for c in codes %}<p>{{c.code}}: {{c.amount}} TL, {{c.uses}} hak</p>{% endfor %}</details>
+<details class=k><summary>Ayarlar</summary><form method=post>""" + C + """<input type=hidden name=act value=ayar><label class=t>Duyuru</label><input name=duyuru value="{{duyuru}}"><label class=t>1 yıldız kaç TL</label><input name=kur type=number step=0.01 min=0.01 value="{{kur}}"><label class=t>Telegram kullanıcı adın</label><input name=tg value="{{tg}}"><button>Kaydet</button></form></details>"""
 
-MEMBER = """<h2>{{u.name}}</h2><p class=k>Bakiye {{u.bal}} TL{{', banlı' if u.banned}}</p>
-<form method=post action="/yonetim"><input type=hidden name=csrf value="{{session.csrf}}"><input type=hidden name=uid value="{{u.id}}"><input type=hidden name=act value=sifre><input name=pw placeholder="Yeni şifre" required><button>Şifre değiştir</button></form>
-<h2>Keyleri</h2>{% for k in keys %}<div class=k><b>{{k.code}}</b><br>{{plans[k.plan][0]}}, {{'durduruldu' if k.paused else (k.expires|tarih if k.expires else 'bitiş yok')}}
-{% for d in devs if d.key_id==k.id %}<br>Cihaz: {{d.hwid}}, son giriş {{d.seen|tarih}}{% endfor %}</div>{% else %}<p>Key yok.</p>{% endfor %}
-<h2>İşlemleri</h2>{% for l in ledger %}<p>{{l.at|tarih}}: {{l.what}} ({{l.amount}} TL)</p>{% endfor %}"""
+MEMBER = """<section><h2>{{u.name}}</h2><p>Bakiye {{u.bal}} TL{{', banlı' if u.banned}}</p><form method=post action="/yonetim">""" + C + """<input type=hidden name=uid value="{{u.id}}"><input type=hidden name=act value=sifre><input name=pw placeholder="Yeni şifre" required><button>Şifre değiştir</button></form></section>
+<section><h2>Keyleri</h2>{% for k in keys %}<div class=k><b>{{k.code}}</b><br>{{plans[k.plan][0]}}, {{'durduruldu' if k.paused else (k.expires|tarih if k.expires else 'bitiş yok')}}{% for d in devs if d.key_id==k.id %}<br>Cihaz: {{d.hwid}}, son giriş {{d.seen|tarih}}{% endfor %}</div>{% else %}<p>Key yok.</p>{% endfor %}</section>
+<section><h2>İşlemleri</h2>{% for l in ledger %}<p>{{l.at|tarih}}: {{l.what}} ({{l.amount}} TL)</p>{% endfor %}</section>"""
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
